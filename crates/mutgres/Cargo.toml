@@ -1,0 +1,13 @@
+[package]
+name = "mutgres"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+futures-core = "0.3"
+tokio-util = "0.7"
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1", features = ["rt", "macros"] }
