@@ -12,7 +12,7 @@ implemented by the prototype.
 
 | Scope | Source of truth | Examples |
 | --- | --- | --- |
-| Cluster | External manager and replicated cluster metadata | Replication factor, placement, supported protocol capabilities |
+| Cluster | Durable cluster configuration and installed group membership | Replication factor, placement, supported protocol capabilities |
 | Database | Replicated catalog | Concurrency mode, transaction limits, default deadlines, retention policy |
 | Node | Deployment configuration | Server roles, memory budget, worker counts, local paths and caches |
 | Operation | Client request within negotiated limits | Shorter deadline, cancellation, scan page size |
@@ -21,6 +21,42 @@ Database policy follows the database across nodes. A local setting cannot
 change transaction semantics. A node short on capacity rejects new work
 rather than silently changing the database limits. Clients can request
 smaller results or shorter waits, never override a safety limit.
+
+## Replication factor
+
+`replication.factor` is the only replica-count setting. It is a positive
+integer `N` (default `3`) counting **all** members of each WAL and metadata
+group, including the primary. It does not count writers or storage caches.
+Derive the durable quorum `Q = floor(N / 2) + 1` using integer division.
+There is no separate quorum setting.
+
+| Factor `N` | Durable quorum `Q` | Required standby flushes | Unavailable standbys tolerated |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 0 | 0 |
+| 2 | 2 | 1 | 0 |
+| 3 | 2 | 1 | 1 |
+| 4 | 3 | 2 | 1 |
+| 5 | 3 | 2 | 2 |
+
+Reject zero, invalid counts and duplicate members. Install exactly `N`
+distinct members at creation. Compute quorum from the installed membership,
+never the number of reachable replicas. A restart, reload or outage cannot
+shrink a group to one. Changing the factor requires a safe
+[membership transition](management.md#open-protocol-decisions), not a
+configuration edit. Until that protocol exists, keep membership fixed.
+
+### Standalone bootstrap
+
+When creating a database with one member, explicitly set the cluster factor:
+
+```toml
+[replication]
+factor = 1
+```
+
+Without this setting creation requires three members. Reject a one-member
+bootstrap with the default rather than inferring the factor from the node's
+roles. Reopening uses the installed membership.
 
 ## Database defaults
 
@@ -83,8 +119,10 @@ the remaining operation time. The active transaction lifetime also bounds
 each operation; the idle transaction timer applies between requests.
 
 On active transaction expiry, prevent further writes and coordinate cleanup.
-After prepare, expiry triggers [outcome recovery](commit.md#recovery-protocol),
-not unilateral rollback. Expiration alone cannot release a [snapshot pin](vacuum.md#snapshot-protection).
+Serialize expiry with the [commit handoff](commit.md#commit-handoff).
+Once the group owns a pending commit or distributed prepare has started,
+expiry triggers outcome recovery, not unilateral rollback. Expiration alone
+cannot release a [snapshot pin](vacuum.md#snapshot-protection).
 
 ### Scan pagination
 
@@ -102,7 +140,8 @@ connection.
 
 ## Node configuration
 
-Example for a small deployment with all four roles on one node:
+This node example runs all four roles. It does not set cluster membership;
+for a one-member database also use the [standalone bootstrap](#standalone-bootstrap).
 
 ```toml
 [node]

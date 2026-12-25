@@ -7,7 +7,7 @@ the durable decision.** Writers share a dedicated replicated write-ahead log
 (WAL) service. Each group of colocated shards maps to a replication group. Independent
 groups can commit concurrently without a global commit log.
 
-The first deployment targets one region across three availability zones.
+The first highly available deployment targets one region across three availability zones.
 Multi-region writes are out of scope. This is the [target design](README.md#prototype-status),
 not the current RPC implementation.
 
@@ -16,13 +16,13 @@ not the current RPC implementation.
 | Server role | Responsibilities | Durable state |
 | --- | --- | --- |
 | Writer | Own sessions, route operations, buffer uncommitted writes, and coordinate commit. | None |
-| Log | Host replicas of multiple groups. Each primary grants key locks or validates versions and streams ordered WAL to standbys. | [WAL via wal-db](wal.md), replication history, and fencing epochs on local SSDs |
+| Log | Host replicas of multiple groups. Each primary grants key locks or validates versions and streams ordered WAL to standbys. | [WAL via wal-db](wal.md), shard generation history, replication history, and fencing epochs on local SSDs |
 | Storage | Serve [MVCC reads](mvcc.md), apply committed changes, cache data, run vacuum, and publish checkpoints. | Immutable data and checkpoints in shared object storage |
-| Metadata | Manage the dictionary catalog, codec versions, configuration, and shard routing. The primary hosts the [timestamp oracle](timestamps.md) and [GC coordinator](vacuum.md). | Replicated catalog, timestamp reservation ceiling, GC boundary, and durable protections |
+| Metadata | Manage logical dictionary identity, codec versions, configuration, and shard routing. The primary hosts the [timestamp oracle](timestamps.md) and [GC coordinator](vacuum.md). | Replicated logical catalog, timestamp reservation ceiling, GC boundary, and durable protections |
 
-Use one binary with configurable roles. Start with one machine per zone, each
-running all four roles. Later, scale roles independently. The following
-illustrates deployment settings; see [node configuration](configuration.md#node-configuration)
+Use one binary with configurable roles. A single replica can run all four
+roles on one machine. The three-zone example below starts with one machine
+per zone. Later, scale roles independently. See [node configuration](configuration.md#node-configuration)
 for local storage, networking, and resource budgets.
 
 ```toml
@@ -36,16 +36,18 @@ factor = 3
 backend = "object"
 ```
 
-**Replicate each group, not each writer.** Place one primary and two standbys
-in separate zones. The [external manager](management.md) assigns each group's
-primary and leadership epoch. Log servers can be primary for some groups and
-standby for others. The metadata service also uses externally managed
-primary/standby replication across the three zones.
+**Replicate each group, not each writer.** The cluster's
+[replication factor](configuration.md#replication-factor) sets one primary
+and `N - 1` standbys per group. The primary and `Q - 1` distinct standbys
+must [durably flush the same history](wal.md#durability-and-acknowledgment).
+At `N = 1` the sole member is the primary; there is no standby or failover.
+The number of groups in a transaction determines whether it needs two-phase
+commit, independently of the number of replicas in each group.
 
-For a fixed group of three, synchronous WAL streaming requires a durable flush
-on the primary and at least one standby in the same epoch before acknowledging
-a commit, prepare, or transaction decision. A standby receiving bytes in memory
-is not enough. Do not fall back to asynchronous acknowledgment on failure.
+For `N = 3`, place one member per zone. The [external manager](management.md)
+assigns each group's primary and leadership epoch. Log servers can be primary
+for some groups and standby for others. The same placement and durability
+rules apply to metadata.
 
 ```mermaid
 flowchart LR
@@ -107,10 +109,27 @@ An ordered scan without a distribution key may span shards. Merge results by
 full encoded key at one snapshot, not in hash order. A large tenant can still
 overload its shard even when other shards are idle.
 
+### Generation authority
+
+Metadata maps a name to a logical dictionary and a shard to its group.
+**The shard group's WAL owns the physical generation history.** Storage
+resolves the generation at the requested version from that group's applied
+history, under the same [safe-read bound](timestamps.md#safe-reads) as the
+data. A metadata cache cannot select a physical ID or override that history.
+Migration must transfer retained mappings with the shard before cutover.
+
+A [clear](mvcc.md#clearing-a-dictionary) commits the same switch across
+all affected shard groups. Metadata does not join merely to change a
+generation. The group named by the clear token always joins first, even
+after a move. Use the single-group path only when that owner and all
+affected shards belong to one group.
+
 ## Commit paths
 
+With no participants, use [snapshot-only completion](commit.md#identity-and-discovery).
 The [session's writer](connections.md#session-lifecycle) tracks all groups
-whose writes, locks, or validation intents participate. The [concurrency controller](locking.md)
+whose writes, locks, validation intents or clear request ownership participate.
+The [concurrency controller](locking.md)
 on each group's log primary is the authority for its keys in both
 [database modes](transactions.md#database-wide-concurrency-control):
 
@@ -146,22 +165,27 @@ sequenceDiagram
     end
     W->>S: Read at required version
     S-->>W: Visible value
-    W-->>C: Read result
+    W-->>C: Read result and recovery token if first enlistment
     C->>W: Stage customer and order updates
     W-->>C: Updates staged with recovery token if not already issued
-    C->>W: Commit
+    C->>W: Commit with recovery token
     W->>L: Submit mutations and transaction context
     L->>L: Verify locks or validate and reserve keys
     L-->>W: Minimum commit timestamp
     W->>T: Allocate version satisfying the bounds
     T-->>W: Commit timestamp
     W->>L: Commit reserved mutations at this version
-    L->>R: Stream WAL with current epoch
+    opt N > 1
+        L->>R: Stream WAL with current epoch
+    end
     L->>L: Flush mutations and commit decision locally
-    R-->>L: At least one standby confirms durable flush
+    opt N > 1
+        R-->>L: Q minus 1 distinct standbys confirm durable flush
+    end
+    L->>L: Advance quorum-durable position
     L-->>W: Committed with commit timestamp
     W-->>C: Commit succeeded
-    L-->>S: Apply committed changes asynchronously
+    L-->>S: Publish durable prefix for asynchronous apply
 ```
 
 ### Multiple replication groups
@@ -182,7 +206,7 @@ sequenceDiagram
     participant A as Group A (decision owner)
     participant B as Group B
     W-->>C: Recovery token for transaction and group A
-    C->>W: Commit transfer
+    C->>W: Commit transfer with recovery token
     W->>A: Register frozen participant list A and B
     A-->>W: Registration durable on quorum
     par Prepare A
@@ -230,8 +254,13 @@ without requiring a global commit log or synchronized writer clocks.
 | Replication group ID | Stable identity of the group responsible for assigned shards |
 | Leadership epoch | Monotonically increasing primary assignment version within one group |
 | [Logical log position](wal.md#logical-positions-and-physical-offsets) | Group ID, originating epoch, and record index; independent of local file offsets |
+| [Quorum-durable position](wal.md#quorum-durable-position) | Last position in the contiguous history durably confirmed by the installed quorum |
 | Start timestamp | Fixed snapshot version, allocated at begin or on first snapshot use depending on concurrency mode |
 | Commit timestamp | One MVCC version shared by all mutations of a committed transaction |
+
+After a primary change, [establish the selected history on a new quorum](management.md#primary-failover)
+before publishing it. Storage must never apply past the group's
+`quorum_durable_position`, even if later WAL bytes are locally available.
 
 The commit timestamp must follow the snapshot and respect conflicting commit
 order. A timestamp alone does not prove that data is visible. Each relevant
@@ -272,10 +301,12 @@ dedicated WAL service rather than putting durable state on writers.
 
 ## Failure and recovery requirements
 
-- **Zone failure:** Acknowledged writes must survive the loss of one zone.
-  A partition without a quorum cannot commit. Shared remote storage must
-  also tolerate the zone loss. A checkpoint alone cannot recover newer writes
-  if all replicas of the required WAL are lost.
+- **Zone failure:** The three-zone example must survive one zone loss.
+  In general, place at most `N - Q` members per zone to retain a quorum
+  after any one zone fails. No partition without a quorum can commit.
+  Shared remote storage must also tolerate the targeted failures. A single
+  replica cannot guarantee recovery after loss of its disk; a checkpoint
+  alone cannot recover newer writes.
 - **Atomic visibility:** A snapshot across dictionaries must see all or none
   of a committed transaction. Independent local log positions are not a
   database-wide snapshot. A replica cannot advance its safe timestamp past
@@ -308,7 +339,7 @@ Exercise both concurrency modes with the same workloads: independent keys,
 a contended counter, and a transfer spanning dictionaries. Measure committed
 throughput, p99 commit latency, lock waits, retries, and cross-zone traffic.
 
-During a transfer, interrupt the coordinator before and after the durable
-decision and isolate one zone. Verify that no snapshot shows half a transfer,
+During a transfer in the three-zone deployment, interrupt the coordinator before
+and after the durable decision and isolate one zone. Verify that no snapshot shows half a transfer,
 no acknowledged write disappears, and reconnecting clients never need to
 guess whether to repeat a commit.

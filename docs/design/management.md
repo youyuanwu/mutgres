@@ -2,12 +2,27 @@
 
 [Design overview](README.md) | [Distributed architecture](distribution.md)
 
-**Mutgres requires an external authority to elect primaries.** On Kubernetes
+**Mutgres requires an external authority to choose between replicas.** On Kubernetes
 that authority is the Mutgres operator, following the separation between
 operator-managed failover and database replication used by
 [CloudNativePG](https://cloudnative-pg.io/docs/1.31/failover/). Mutgres does
 not run an internal election or embed Raft. The operator is not a transaction
 coordinator and does not participate in individual commits.
+
+## Single replica
+
+At [factor one](configuration.md#replication-factor) there is no election or
+standby promotion. For an embedded database, persist the group and sole
+member identity at creation. Require exclusive ownership of the database
+directory for the process lifetime, verify the installed membership, and
+[recover the local history](wal.md#single-replica-recovery) with a fresh
+durable epoch before serving. Refuse a second opener or uncertain ownership.
+This requires exclusive local storage, not competing hosts mounting copies.
+
+A managed single replica still obeys its external assignment and fencing.
+If the sole member is unavailable, the group is unavailable. Do not create
+a replacement from an empty log or treat an isolated member of a larger
+group as a standalone database.
 
 ## Responsibilities
 
@@ -47,8 +62,9 @@ operator. There is no fallback to self-promotion when management is unavailable.
 
 ## Primary failover
 
-The following example uses a fixed three-replica group. The external manager
-chooses the candidate; the replicas enforce the safety checks.
+The following example uses a fixed three-replica group. For any `N > 1`
+use the [installed majority](configuration.md#replication-factor). The
+external manager chooses the candidate; the replicas enforce the safety checks.
 
 ```mermaid
 sequenceDiagram
@@ -60,8 +76,9 @@ sequenceDiagram
     M->>R: Fence the old primary for this group
     R-->>M: Persisted epoch and durable WAL history
     M->>M: Verify fencing and select a recoverable history
-    M->>P: Install assignment and recover
-    P->>R: Establish synchronous replication in the new epoch
+    M->>P: Install assignment and recover selected history
+    P->>R: Replicate history through PrimaryActivation in new epoch
+    R-->>P: Required standby flushes confirmed
     P-->>M: Ready to serve
     M-->>W: Publish new route via metadata service
 ```
@@ -77,7 +94,15 @@ sequenceDiagram
    positions. A high [record index](wal.md#logical-positions-and-physical-offsets)
    on a divergent history is not proof of safety.
    If fencing or recovery cannot be proven, keep the group unavailable.
-3. **Restore service.** Rebuild unresolved prepared locks, reservations, and
+3. **Establish quorum readiness.** Append `PrimaryActivation` in the new
+   epoch after the selected prefix. Flush that entire history through the
+   activation on the primary and `Q - 1` distinct standbys under the installed
+   membership. Only then publish the [quorum-durable position](wal.md#quorum-durable-position).
+   Reachable replicas or a new assignment alone are insufficient. Until this
+   succeeds, do not serve outcomes, release recovered changes to storage,
+   issue timestamps or publish read barriers. If interrupted, repeat recovery
+   with a fresh epoch. Activation does not prove the selection in step 2.
+4. **Restore service.** Rebuild unresolved prepared locks, reservations, and
    dictionary barriers before serving requests. Unrelated work can proceed
    while the resolver contacts the [decision owner](distribution.md#multiple-replication-groups).
    A new metadata primary must [reserve timestamps above the previous durable ceiling](timestamps.md#allocation-and-failover),

@@ -11,8 +11,10 @@ metadata service, or the Kubernetes operator.
 
 The writer assigns a globally unique 128-bit transaction ID at begin. It is
 independent of the snapshot timestamp, which may not exist yet. A group joins
-when the transaction needs a write, lock, or validation reservation there.
-A snapshot read alone does not enlist a group.
+on the first write, lock or validation intent there. An optimistic
+update-intent read enlists its group before returning, even if no write
+follows. Enlistment does not reserve the key; validation still does that
+at commit. An ordinary snapshot read alone does not enlist a group.
 
 The first group to join becomes the decision owner for the lifetime of the
 transaction. The writer returns `(transaction_id, decision_group_id)` as a
@@ -20,6 +22,20 @@ transaction. The writer returns `(transaction_id, decision_group_id)` as a
 retains it before requesting commit. A replacement writer can route the token
 to the group's current primary without a global transaction directory. Moving
 a shard must not change the owner of an existing transaction.
+
+For an [independent clear](connections.md#recoverable-clear), the token
+selects the first participant before execution. That group participates
+as decision owner even if it now holds no affected shard. Include it in
+registration, prepare and resolution whenever there are other participants.
+Its durable work is the request binding and outcome, not a data mutation.
+
+An empty or snapshot-only transaction with **zero participants** has no
+mutation, lock or validation to decide. Finish it by releasing its snapshot
+and session resources, without a WAL decision, commit timestamp or recovery
+token. Return `Commit::ReadOnly { transaction_id }` on success. An enlisted
+transaction, even one with only locks or validation intents, follows the
+normal decision path and returns `Commit::Committed { transaction_id, commit_ts }`
+on success.
 
 ## Decision and participant states
 
@@ -32,7 +48,9 @@ is no implicit commit: even unanimous prepare votes are not a final decision.
 stateDiagram-v2
     [*] --> Active
     Active --> Preparing: Durable registration
-    Active --> Committed: Single-group durable commit
+    Active --> Committing: Single-group handoff
+    Committing --> Committed: Durable decision
+    Committing --> Aborted: Commit excluded and abort confirmed
     Active --> Aborted: Abort before commit
     Preparing --> Committed: All prepared and decision durable
     Preparing --> Aborted: Durable abort by owner
@@ -62,6 +80,25 @@ decision. Recording a commit and applying it to [local storage](storage.md)
 are separate steps. A participant that has not caught up must respect the
 [safe-read barrier](timestamps.md#safe-reads).
 
+## Commit handoff
+
+For a single group, serialize the transition from `Active` to `Committing`
+with abort, expiry and disconnect cleanup in the primary's transaction
+registry **before** submitting a decision to the WAL. If abort wins, reject
+the commit. If handoff wins, the group owns completion independently of the
+session. Keep locks, validation reservations and generation barriers until
+the outcome is established. Do not hold registry latches across I/O.
+
+`Committing` is an internal execution state, not a second durable prepare.
+While live it maps to pending `Active` status for lookup, never permission
+to abort. A sync error, timeout or lost reply does not prove abort. Stop
+conflicting work and recover [authoritative history](wal.md#recovery-and-retention)
+when durability is uncertain. Honor any recovered commit. Only confirm abort
+after excluding a surviving decision and fencing late submissions; persist
+the abort before reporting it to status callers. If proof is unavailable,
+report `Unknown`. For distributed work, protect the registration handoff
+likewise until the owner can establish whether registration took effect.
+
 ## Recovery protocol
 
 The writer heartbeats the owner during distributed commit. The owner tracks
@@ -77,7 +114,7 @@ also trigger resolution. No separate recovery service is required.
 
 | Observation | Action |
 | --- | --- |
-| Writer lost before registration | No distributed prepare was allowed. Discard transient work and release abandoned locks only after excluding stale requests. |
+| Writer lost before distributed registration | No prepare was allowed. Discard transient work and release abandoned locks only after excluding pending registration and stale requests. |
 | Owner reports `Preparing` with a live writer | Wait for the writer. Do not independently decide the outcome. |
 | Heartbeats expire during prepare | Ask the owner to fence the old coordinator and resolve the transaction, even if every participant prepared. |
 | Owner reports `Committed(commit_ts)` | Durably resolve each participant at that same timestamp and finish applying its mutations. |

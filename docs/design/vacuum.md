@@ -43,9 +43,26 @@ flowchart TB
   idle transactions, but do not drop a pin solely because a heartbeat is
   late. Fence the holder and drain outstanding reads before releasing it.
 - Replicate the boundary before publishing it. After a metadata restart,
-  **pause advancement** until the last published boundary and protections
-  are restored or prior holders are safely fenced. Never use a jump in
+  recover the last published boundary before serving snapshots. **Pause
+  advancement** until protections are restored or prior holders are safely
+  fenced. Never use a jump in
   newly allocated timestamps as evidence that old readers have finished.
+
+### Checkpoint and restore
+
+Persist `GcBoundary` through the [metadata quorum](wal.md#quorum-durable-position)
+before authorizing reclamation. Record durable protection creation, changes
+and release in `SnapshotProtection` records. In a single-member database
+these use the same local WAL. A transient pin omitted from durable state
+requires fencing and draining its holder before resuming GC.
+
+The checkpoint manifest includes `gc_ts`, outstanding durable protections
+and the metadata replay position covering them. The boundary must cover
+all reclamation already reflected in the checkpoint data. Replay subsequent
+metadata records in order before admitting snapshots. Never infer a lower
+boundary from surviving versions or default a missing boundary to zero.
+If the boundary cannot be established, keep snapshot reads and vacuum
+unavailable. Retain the WAL until a verified restore can enforce these rules.
 
 ## Version reclamation
 

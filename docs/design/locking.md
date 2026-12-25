@@ -151,6 +151,7 @@ fences an abandoned writer and is independent of this group epoch.
 | --- | --- |
 | Wait queues and internal latches | Discard. Interrupted requests cannot assume success. |
 | Active S, U, X, unprepared barriers and reservations | Invalidate the transaction if it depended on a lost grant. Never silently reacquire on its behalf. |
+| [Commit handed off](commit.md#commit-handoff), outcome uncertain | Recover authoritative history and exclude late submissions before allowing conflicting grants. Never treat the lost in-memory state as proof of abort. |
 | Unresolved durable prepare | Reconstruct key locks, reservations, and barriers from checkpoint and WAL before admitting conflicting work. |
 | Durable final decision | Complete resolution idempotently; do not recreate a finished transaction's locks. |
 

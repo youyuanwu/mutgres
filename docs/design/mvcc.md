@@ -74,6 +74,20 @@ physical versions.
 catalog mapping instead of writing a tombstone per key or calling Fjall's
 whole-keyspace `clear`, which would affect other dictionaries too.
 
+The [clear token](connections.md#recoverable-clear) fixes the first
+participant and decision owner. Route execution, retries and outcome
+lookups to that group, not a server address. The owner serializes attempts
+by request ID and binds it to the canonical request (database, logical dictionary
+and operation parameters, not the current physical generation). Check this
+binding **before** choosing a generation. Reject a different request under
+the same ID. Join an in-flight attempt or return its recorded outcome;
+never run a second switch for the same request.
+
+For example, if the token names G1 but the only shard moves to G2 before
+the first attempt, G1 still owns the request. Use registered two-phase
+commit across G1 and G2, not a single-group commit on G2. If G1 cannot
+be reached, do not elect a different request owner.
+
 ```mermaid
 flowchart LR
     D["Users: logical ID 10"] --> C["Versioned catalog"]
@@ -83,19 +97,30 @@ flowchart LR
     A -.->|After protection ends| V["Background vacuum"]
 ```
 
-1. Serialize generation changes for the dictionary and allocate a new,
-   never-reused physical ID. Include the expected old ID in the operation.
-2. Acquire exclusive [dictionary barriers](locking.md#dictionary-barriers)
-   across affected groups. Respect existing pessimistic locks and resolve
+1. Resolve the complete shard set, including empty shards, under one
+   placement version. Acquire exclusive [dictionary barriers](locking.md#dictionary-barriers)
+   across all current shard groups. Serialize ownership changes with the
+   switch; reject stale placement before proceeding.
+2. Under the barriers, verify the expected old physical ID against each
+   group's authoritative generation history. Allocate one never-reused
+   physical ID for all shards. Respect existing pessimistic locks and resolve
    conflicting prepared work.
    Optimistic writers must validate their generation before committing. A
    stale write must fail, never silently move to the new generation.
-3. Use one [atomic decision](distribution.md#commit-paths) and one clear
-   timestamp across shards. Record the mapping in replicated history so
-   replay installs the same physical ID. An aborted clear changes nothing.
+3. Record `GenerationSwitch` in each affected shard group's WAL. Use one
+   [atomic decision](distribution.md#commit-paths) and one clear timestamp
+   across shards. Bind the [request and outcome](wal.md#logical-record-types)
+   to that same decision so replay installs the same physical ID and restores
+   deduplication. A definitive abort records the request outcome without
+   changing the mapping.
 4. Snapshots before the clear keep using the old generation. Snapshots at or
    after it use the new one. Retain the old mapping and data until
    [vacuum can reclaim them](vacuum.md#version-reclamation).
+
+Retain the request binding, outcome and lookup route through checkpointing
+and restart under the [decision retention rules](commit.md#retention-and-validation).
+If an earlier outcome cannot be established, do not treat an expired or
+ambiguous retry as a new clear.
 
 The foreground work scales with participating groups, not the number of
 keys. The next scan can seek directly into the new generation. Physical

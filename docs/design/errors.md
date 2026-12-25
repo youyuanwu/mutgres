@@ -20,9 +20,12 @@ infallible. Examples of target signatures:
 | `try_add` | `Result<bool, TryAddError>` | `LockTimeout`, `ValueEncoding` |
 | `try_get_value` | `Result<Option<V>, TryGetValueError>` | `LockTimeout`, `ValueDecoding`, `SnapshotTooOld` |
 | `try_update` | `Result<bool, TryUpdateError>` | `LockUpgradeConflict`, `ValueDecoding`, `ValueEncoding` |
-| `commit` | `Result<Commit, CommitError>` | `WriteConflict`, `LockLost`, `OutcomeUnknown { token }` |
+| `commit` | `Result<Commit, CommitError>` | `WriteConflict`, `LockLost`, `ReadOnlyFinishUnconfirmed`, `OutcomeUnknown { token }` |
 | `abort` | `Result<(), AbortError>` | `AlreadyCommitted`, `ConfirmationLost` |
-| `clear` | `Result<(), ClearError>` | `LockTimeout`, `OutcomeUnknown { request_id }` |
+| `prepare_clear` | `Result<ClearToken, PrepareClearError>` | `DictionaryNotFound`, `OwnerUnavailable` |
+| `clear_with_token` | `Result<(), ClearWithTokenError>` | `InvalidToken`, `TokenExpired`, `LockTimeout`, `OutcomeUnknown` |
+| `clear_status` | `Result<ClearStatus, ClearStatusError>` | `InvalidToken`, `OwnerUnavailable` |
+| `clear` | `Result<(), ClearError>` | `LockTimeout`, `OutcomeUnknown { token }` |
 | `transaction_status` | `Result<TransactionStatus, TransactionStatusError>` | `InvalidToken`, `OwnerUnavailable` |
 
 These examples are not exhaustive. Use the same operation-specific types
@@ -97,13 +100,14 @@ from the error code. Do not expose a universal `is_retryable` flag.
 | --- | --- |
 | Rejected or cancelled before dispatch | Leave the active transaction usable. |
 | Stale route or busy server, proven not executed | Refresh routing or back off within the original deadline, only if transaction authority is still valid. |
-| Interrupted staged write | Prevent commit and coordinate rollback. Do not assume cancellation undid the write. |
+| Interrupted staged write or potentially enlisting read | Prevent commit and coordinate rollback. Do not infer that no group joined from a missing reply. |
 | Active transaction lost a grant or timed out waiting for a lock | Follow [lock cleanup](locking.md#queues-upgrades-and-timeouts). A prepared participant must consult the decision owner. |
 | Confirmed abort due to a transient conflict | Allow an explicit, replay-safe retry of the entire transaction with a fresh snapshot. |
-| Commit possibly accepted, no definitive response | Return `CommitError::OutcomeUnknown` with the retained token. [Resolve the outcome](connections.md#recovery-token) before retrying. |
-| Independent mutation possibly accepted | Resolve by stable request ID. Never blindly replay the mutation. |
+| Enlisted commit possibly accepted, no definitive response | Return `CommitError::OutcomeUnknown` with the retained token. [Resolve the outcome](connections.md#recovery-token) before retrying. |
+| Zero-participant finish reply lost | Return `CommitError::ReadOnlyFinishUnconfirmed`; there is no durable outcome to query. |
+| Independent mutation possibly accepted | Resolve using the [retained clear token](connections.md#recoverable-clear) or equivalent stable request identity. Never blindly replay the mutation. |
 
-Independently committed operations such as `clear` need durable request
+Independently committed operations such as [clear](mvcc.md#clearing-a-dictionary) need durable request
 deduplication and outcome lookup. Reusing an ID for the same request returns
 the original outcome; reject a different payload under that ID. A second clear
 under a fresh ID could delete entries inserted after the first one succeeded.

@@ -36,7 +36,9 @@ and their acceptance checks.
 storage servers materialize the results.** Any writer can coordinate a
 transaction. There is no single global transaction coordinator.
 
-**An external manager elects replication group primaries.** The first target
+**One [replication factor](configuration.md#replication-factor) sets the
+group size.** A single replica uses local durability without a standby.
+For larger groups an external manager elects primaries; the first target
 is a Kubernetes operator. Mutgres enforces the manager's decisions and
 replicates WAL without embedding its own leader election protocol.
 
@@ -65,7 +67,8 @@ structured value codec. Ordered keys retain their own encoding.
 Related dictionaries can [share a distribution key](distribution.md#sharding-and-colocation)
 so their updates commit through one replication group. Transactions spanning
 groups use [two-phase commit](distribution.md#multiple-replication-groups) with
-durable participant registration. The first participating group owns the
+durable participant registration. Snapshot-only work needs no decision.
+The first participating group owns the
 [recoverable decision](commit.md#identity-and-discovery). Both paths support
 pessimistic locking and optimistic validation.
 

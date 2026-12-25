@@ -72,9 +72,13 @@ a socket. Keep the network adapter optional for that build. A remote client
 needs neither storage library. This preserves today's dependency from
 `mutgres-rpc` to `mutgres`; do not re-export the RPC client from `mutgres`.
 
-Both paths hold one exclusive transaction borrow per operation. Keep callbacks
-on the provider until a remote delivery protocol exists. Do not silently
-implement remote subscriptions as no-ops.
+Both paths hold one exclusive transaction borrow per operation. In Phase 1,
+move `Subscription`, `subscribe`, `set_rebuild_handler` and
+`clear_rebuild_handler` out of `ReliableDictionary<K, V>` into a
+`DictionaryNotifications<K, V>: ReliableDictionary<K, V>` extension trait.
+Require it only for consumers registering handlers. Both providers support
+the base dictionary contract; only notification-capable providers implement
+the extension. Do not provide remote stubs until a delivery protocol exists.
 
 ## Internal interfaces
 

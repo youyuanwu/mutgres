@@ -34,13 +34,17 @@ versions and at least the caller's requested minimum. If one request finishes
 before another starts, the second receives a higher version, even on another
 writer. Clock skew between data centers does not affect this ordering.
 
-The oracle can batch outstanding requests. It must not lease independent
+The diagram shows the three-replica example. The oracle can batch outstanding
+requests. It must not lease independent
 ranges to writers: a slow writer could issue an old version after a newer
 transaction has already committed.
 
-1. Before using a range, replicate its inclusive upper bound to a durable
-   metadata quorum. Only the active oracle consumes that range, in memory.
-   Allocations do not require a separate durable write per timestamp.
+1. Before using a range, flush a `TimestampReservation` containing the
+   allocator epoch and inclusive upper bound to the
+   [metadata quorum](configuration.md#replication-factor). In the first
+   milestone metadata shares the single local WAL; one durable flush suffices.
+   Only the active oracle consumes that range, in memory. Allocations do not
+   require a separate durable write per timestamp.
 2. If the primary loses authority, stop allocating even if its range is not
    exhausted. Clients must not fall back to local clocks or cached ranges.
 3. On restart or promotion, fence the old allocator, recover the highest durable reservation
@@ -54,6 +58,8 @@ Persist the allocation epoch and inclusive reservation ceiling, not each
 increment of the in-memory counter. Even a restart on the same machine must
 discard unused allocations. If authority or the ceiling cannot be established,
 keep allocation unavailable. Never wrap the counter on exhaustion.
+Recover the highest reservation from checkpoint and WAL, not the largest
+commit timestamp: even snapshot-only allocations consume versions.
 
 | Work during an oracle outage | Behavior |
 | --- | --- |
@@ -97,7 +103,9 @@ it**. Track two inclusive bounds for each replication group:
   to serve that version. It cannot exceed the group's `resolved_ts`.
 
 The primary publishes `resolved_ts` together with the group, leadership epoch,
-and required logical WAL position. Before publishing, it must exclude future
+and required logical WAL position. That position must be covered by the
+[quorum-durable prefix](wal.md#quorum-durable-position). Before publishing,
+the primary must exclude future
 commit assignments through that bound and account for all outstanding
 reservations and prepares. An unresolved transaction that could commit at 105
 prevents resolving through 105, even if a later commit at 110 is already known.
@@ -109,6 +117,15 @@ the **same** requested version, with `gc_ts <= start_ts <= safe_ts`. The
 [GC boundary](vacuum.md#snapshot-protection) protects the lower end of this
 interval. Wait or reroute a lagging read; never substitute an older snapshot
 for just one shard.
+
+These rules also apply to one replica. In the local engine, serialize
+commit timestamp assignment with registration of the pending decision
+and snapshot barrier creation. A barrier for `R` must account for every
+pending assignment at or below `R`; subsequent assignments must exceed `R`.
+Wait for those outcomes and for storage to apply the required WAL prefix
+before serving the first page. Do not hold an internal latch while waiting.
+Every page uses the same snapshot; a newer applied commit cannot fill a
+gap in the resolved history.
 
 For example, a transfer commits at 105. Storage A is safe through 110 and
 storage B through 102. A snapshot at 105 can read A, but must wait for B or

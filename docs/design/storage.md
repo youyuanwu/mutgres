@@ -30,22 +30,28 @@ use the same layout.
 | Keyspace | Contents |
 | --- | --- |
 | `data` | [Committed versions and tombstones](mvcc.md#physical-records) ordered by shard, physical dictionary, user key, and descending commit timestamp |
-| `catalog` | Local copy of dictionary metadata, including the [generation history](mvcc.md#clearing-a-dictionary) |
+| `catalog` | Logical dictionary metadata and [generation mappings](distribution.md#generation-authority) materialized from each shard group's WAL |
 | `progress` | Applied logical WAL position and history identity for each replication group |
 
-The metadata service owns the logical catalog. A local Fjall snapshot can
+The metadata service owns the logical catalog, not the physical generation
+selected for a read. Look up the generation and data at the same version
+on a shard replica safe through that version. A local Fjall snapshot can
 stabilize a local read across keyspaces, but it does not select a distributed
 MVCC timestamp. Mutgres [vacuum](vacuum.md) removes obsolete records before
 Fjall compaction can reclaim their space.
 
 ## Applying committed changes
 
-The [replicated WAL](wal.md) establishes the transaction outcome. Fjall's journal
+The [authoritative WAL](wal.md#durability-and-acknowledgment) establishes
+the transaction outcome, including at factor one. Fjall's journal
 protects the local copy while a storage server applies that outcome. The
 initial implementation accepts the extra local writes; client commits do not
 wait for Fjall.
 
-1. Consume a contiguous prefix of a replication group's WAL. Do not expose
+1. Consume a contiguous prefix only through the group's published
+   [quorum-durable position](wal.md#quorum-durable-position). Verify the
+   history, membership and active epoch; reject stale or divergent progress.
+   Never apply a locally available suffix speculatively. Do not expose
    prepared mutations or advance past unresolved work that would be lost on
    restart.
 2. Write the committed versions, any catalog changes, and the group's applied
@@ -68,7 +74,8 @@ verify the group's resolved timestamp and the WAL history it covers.
 
 Fjall is not the shared storage layer. The target recovery path after local
 disk loss is to restore a verified immutable checkpoint from object storage
-and replay retained WAL. A local journal flush alone never authorizes
+and replay retained WAL. Restore the [GC boundary and snapshot protections](vacuum.md#checkpoint-and-restore)
+alongside the materialized data. A local journal flush alone never authorizes
 replicated WAL truncation. Use [Vercode for checkpoint manifests](serialization.md#format-boundaries).
 The checkpoint data file format remains open and need not match Fjall's
 on-disk files.
